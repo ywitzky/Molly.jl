@@ -515,14 +515,16 @@ end
     end
 end
 
-#=
-The forces of a tuple of interaction lists, with a kernel for each list. A single kernel
-for every list was tried, which saves launches, but took longer on the device than the
-kernels for the lists together, as each thread then needs the registers and instruction
-cache of every type of interaction.
-=#
+# The forces of the interaction lists, with a kernel per list or, if `fused`, one kernel
+#   for all, see `autotune_fuse_specific!`
 function specific_forces_gpu!(fs_mat, vir, inter_lists::Tuple, coords, velocities, atoms,
-                              boundary, needs_vir, step_n, force_units, float_type)
+                              boundary, needs_vir, step_n, force_units, float_type;
+                              fused::Bool=false)
+    if fused && length(inter_lists) > 1
+        return specific_forces_fused_gpu!(fs_mat, vir, inter_lists, coords, velocities,
+                                          atoms, boundary, needs_vir, step_n, force_units,
+                                          float_type)
+    end
     for inter_list in inter_lists
         specific_forces_gpu!(fs_mat, vir, inter_list, coords, velocities, atoms, boundary,
                              needs_vir, step_n, force_units, float_type)
@@ -627,6 +629,66 @@ end
     end
 end
 
+# The forces of all lists with one kernel, whose work-items run over the interactions of
+#   the lists one list after the other
+function specific_forces_fused_gpu!(fs_mat, vir, inter_lists::Tuple,
+                                    coords::AbstractArray{SVector{D, C}}, velocities, atoms,
+                                    boundary, ::Val{needs_vir}, step_n, force_units,
+                                    ::Val{T}) where {D, C, needs_vir, T}
+    n = sum(length, inter_lists)
+    n == 0 && return fs_mat
+    backend = get_backend(coords)
+    kernel! = ka_kernel(specific_forces_fused_kernel!, backend, gpu_threads_specific(n),
+                        Val(default_threads_specific))
+    lists = map(l -> (idx=inter_list_indices(l), inters=l.inters, data=l.data), inter_lists)
+    launch_kernel!(kernel!, fs_mat, vir, coords, velocities, atoms, boundary, step_n,
+                   lists, Val(needs_vir), Val(D), Val(force_units); ndrange=n)
+    return fs_mat
+end
+
+@kernel inbounds=true function specific_forces_fused_kernel!(fs_mat, vir, @Const(coords),
+                                        @Const(velocities), @Const(atoms), boundary, step_n,
+                                        @Const(lists), ::Val{needs_vir}, ::Val{D},
+                                        ::Val{F}) where {needs_vir, D, F}
+    vir_i = specific_force_in_lists!(@index(Global, Linear), lists, fs_mat, coords,
+                                     velocities, atoms, boundary, step_n, Val(needs_vir),
+                                     Val(D), Val(F), eltype(vir))
+    # Reached by all work-items of the work-group
+    if needs_vir
+        vir_group = @groupreduce(+, vir_i, zero(SMatrix{D, D, eltype(vir)}))
+        add_group_virial!(vir, vir_group, @index(Local, Linear), @index(Group, Linear))
+    end
+end
+
+# The work of interaction `inter_i` counted over the lists, by recursion over the tuple
+#   `lists`: `inter_i` is the number within the remaining lists, e.g. with 50 bonds, 30
+#   angles and 40 torsions, `inter_i = 100` skips the bonds (50 left) and the angles (20
+#   left) and is torsion 20
+# Start of the recursion, with all lists, and each step of it
+@inline function specific_force_in_lists!(inter_i, lists::Tuple, fs_mat, coords, velocities,
+                                          atoms, boundary, step_n, needs_vir, D, F, V)
+    l = first(lists)
+    n = length(l.inters)
+    if inter_i <= n
+        # `inter_i` is in this list, so the work is done here
+        return specific_force_item!(fs_mat, coords, velocities, atoms, boundary, step_n,
+                                    inter_i, l.idx, l.inters, l.data, needs_vir, D, F, V)
+    else
+        # Not in this list, so recurse with the remaining lists and a shifted `inter_i`
+        return specific_force_in_lists!(inter_i - n, Base.tail(lists), fs_mat, coords,
+                                        velocities, atoms, boundary, step_n, needs_vir, D,
+                                        F, V)
+    end
+end
+
+# End of the recursion: no list is left, so the work-item is beyond the last list and has
+#   a zero virial contribution
+@inline function specific_force_in_lists!(inter_i, ::Tuple{}, fs_mat, coords, velocities,
+                                          atoms, boundary, step_n, needs_vir, ::Val{D}, F,
+                                          ::Type{V}) where {D, V}
+    return zero(SMatrix{D, D, V})
+end
+
 #=
 Whether a kernel may be compiled with fast math for arguments `args`, which back-ends that
 support it can read when launching it, see `fastmath_backend`. As with the tiled pairwise
@@ -636,6 +698,8 @@ about the rounding error of Float32.
 =#
 kernel_fastmath(kernel_fn, args) = false
 kernel_fastmath(::typeof(gpu_specific_force_kernel!), args::Tuple) =
+    (eltype(first(args)) == Float32)
+kernel_fastmath(::typeof(gpu_specific_forces_fused_kernel!), args::Tuple) =
     (eltype(first(args)) == Float32)
 
 function pairwise_pe_loop_gpu!(pe_vec_nounits, buffers, sys::System{<:Any, <:AbstractGPUArray},

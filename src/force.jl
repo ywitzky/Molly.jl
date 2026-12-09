@@ -1643,7 +1643,8 @@ function gpu_forces!(fs,
         specific_forces_gpu!(buffers.fs_mat, buffers.virial_slots,
                              values(specific_inter_lists), sys.coords, sys.velocities,
                              sys.atoms, sys.boundary, Val(needs_vir), step_n, sys.force_units,
-                             Val(T))
+                             Val(T);
+                             fused=(fuse_specific_lists(sys.launch_config) && !sys.grad_safe))
 
         if length(pis_nl) > 0
             finish_pairwise_forces_gpu!(buffers, sys, pis_nl, neighbors, Val(needs_vir),
@@ -1731,7 +1732,8 @@ function gpu_forces_concurrent!(fs,
             specific_forces_gpu!(buffers.fs_mat, buffers.virial_slots,
                                  values(specific_inter_lists), sys.coords, sys.velocities,
                                  sys.atoms, sys.boundary, Val(needs_vir), step_n,
-                                 sys.force_units, Val(T))
+                                 sys.force_units, Val(T);
+                                 fused=(fuse_specific_lists(sys.launch_config) && !sys.grad_safe))
             general_forces!()
         end
         if length(pis_nonl) > 0

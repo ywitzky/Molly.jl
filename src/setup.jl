@@ -561,7 +561,10 @@ Each residue is matched to a residue template of the force field, and a
     the update interval.
 - `launch_config=Molly.TileLaunchConfig()`: stored launch overrides of the tiled
     kernels of [`GPUNeighborFinder`](@ref) for this system. Ignored by systems that do
-    not use them.
+    not use them. `fuse_specific=true` calculates all specific interactions in one GPU
+    kernel, which is faster on small systems, `false` in a kernel per list. If not given, a
+    kernel per list is used, unless [`optimize_tile_launch_config!`](@ref) chooses one
+    kernel.
 - `autotune_launch=true`: whether to autotune the launch parameters of the tiled
     kernels of [`GPUNeighborFinder`](@ref) at the end of setup, see
     [`optimize_tile_launch_config!`](@ref). This is a no-op for systems that do not use

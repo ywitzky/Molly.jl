@@ -48,6 +48,11 @@ const AUTOTUNE_ENERGY_BLOCK_Y_CANDIDATES = (1, 2, 4, 8, 16)
 const AUTOTUNE_TILE_THREAD_CANDIDATES = ((8, 8), (16, 8), (16, 16), (32, 8), (32, 16))
 const AUTOTUNE_WARMUP_RUNS = 1
 const AUTOTUNE_MEASURE_RUNS = 3
+# Larger systems are limited by device time, where a kernel per list was faster
+const AUTOTUNE_FUSE_SPECIFIC_MAX_ATOMS = 100_000
+# Each call is waited for, so that the launch time counts as in a simulation step
+const AUTOTUNE_FUSE_SPECIFIC_CALLS = 50
+const AUTOTUNE_FUSE_SPECIFIC_ROUNDS = 6
 
 #=
 The tuned configurations are cached in the process, for the backend type and the device,
@@ -364,6 +369,48 @@ function autotune_energy_block_y!(buffers, sys::System{D, <:Any, T, TH}, pairwis
 end
 
 #=
+    autotune_fuse_specific!(sys)
+
+Whether the forces of the system are faster with one kernel for all specific interaction
+lists than with a kernel per list, timed over force calculations without the virial, each
+waited for, with the launch configuration of the system. The whole force calculation is
+timed, as the kernels of the specific interactions run next to the pairwise force kernel.
+Systems with one list or at least `AUTOTUNE_FUSE_SPECIFIC_MAX_ATOMS` atoms use a kernel per
+list.
+=#
+function autotune_fuse_specific!(sys)
+    n_lists = count(l -> length(l) > 0, values(sys.specific_inter_lists))
+    (length(sys) >= AUTOTUNE_FUSE_SPECIFIC_MAX_ATOMS || n_lists < 2) && return false
+    backend = get_backend(sys.coords)
+    config = tile_launch_config(sys)
+    neighbors = find_neighbors(sys, sys.neighbor_finder, nothing, 0, true; n_threads=1)
+    buffers = init_buffers!(sys, 1)
+    fs = zero_forces(sys)
+    run_forces! = () -> for step_n in 1:AUTOTUNE_FUSE_SPECIFIC_CALLS
+        forces!(fs, sys, neighbors, step_n, buffers, Val(false); n_threads=1)
+        KernelAbstractions.synchronize(backend)
+    end
+    times = [Inf, Inf] # A kernel per list, one kernel
+    try
+        for round_i in 0:AUTOTUNE_FUSE_SPECIFIC_ROUNDS
+            # Alternate which choice is timed first
+            for fused in (iseven(round_i) ? (false, true) : (true, false))
+                set_tile_launch_config!(sys, TileLaunchConfig(config; fuse_specific=fused))
+                if round_i == 0 # Warm-up, compiles the kernels
+                    run_forces!()
+                else
+                    times[fused + 1] = min(times[fused + 1],
+                                           autotune_stage_time_ms!(run_forces!, backend))
+                end
+            end
+        end
+    finally
+        set_tile_launch_config!(sys, config)
+    end
+    return times[2] < times[1]
+end
+
+#=
     autotune_tile_launch_config(sys, pairwise_inters, force_maxregs_override)
 
 Perform a full autotuning run for the tiled pairwise kernels. Sets up temporary buffers
@@ -413,8 +460,10 @@ launch candidates for the force, energy and tile search kernels and, for systems
 enough for either to be faster, the tree search against the all-pairs search for
 interacting tiles. It caches the result for the device and the system signature, and
 writes the winning values into `system.launch_config`, keeping any values already set
-there or with the `MOLLY_TILE_*` environment variables. It returns the force kernel
-`block_y` that is used.
+there or with the `MOLLY_TILE_*` environment variables. For systems with fewer than
+100,000 atoms and at least two specific interaction lists, it also times whether one
+kernel for all lists is faster than a kernel per list, unless `fuse_specific` is given.
+It returns the force kernel `block_y` that is used.
 For other systems this does nothing and returns `nothing`.
 This is called when setting up a [`System`](@ref) from a file unless
 `autotune_launch=false` is given.
@@ -442,8 +491,19 @@ function optimize_tile_launch_config!(sys::System{<:Any, <:AbstractGPUArray})
     needs_energy = energy_block_y_override === nothing
     needs_tile = tile_threads_override === nothing
     needs_tree = tile_tree_min_blocks_override === nothing
+    needs_fuse = config_fuse_specific(current_config) === nothing
+
+    # One kernel for the specific interaction lists is timed with the launch configuration
+    #   of the tiled kernels, as a simulation runs them
+    function tune_fuse!()
+        needs_fuse || return
+        fused = autotune_fuse_specific!(sys)
+        set_tile_launch_config!(sys, TileLaunchConfig(tile_launch_config(sys);
+                                                      fuse_specific=fused))
+    end
 
     if !(needs_force || needs_energy || needs_tile || needs_tree)
+        tune_fuse!()
         return force_block_y_override
     end
 
@@ -464,8 +524,10 @@ function optimize_tile_launch_config!(sys::System{<:Any, <:AbstractGPUArray})
                                         current_energy_block_y,
         tile_tree_min_blocks = needs_tree ? config_tile_tree_min_blocks(tuned_config) :
                                             config_tile_tree_min_blocks(current_config),
+        fuse_specific = config_fuse_specific(current_config),
     )
     set_tile_launch_config!(sys, merged_config)
+    tune_fuse!()
 
     return something(
         effective_force_block_y_override(merged_config),

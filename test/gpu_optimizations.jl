@@ -504,3 +504,81 @@ end
     @test Molly.hilbert_cell_index(-0.1f0, 2.0f0, 0.5f0, true, 2) == UInt32(3)
     @test_throws InexactError Molly.hilbert_cell_index(NaN32, 2.0f0, 0.5f0, true, 2)
 end
+
+@testset "Fused specific force kernel" begin
+    ff = MolecularForceField(joinpath.(ff_dir, ["ff99SBildn.xml", "tip3p.xml"])...)
+    for AT in array_list_metal[2:end]
+        Molly.uses_gpu_neighbor_finder(AT) || continue
+        T = Molly.default_float_type(AT, Float64)
+        mk_sys(; kwargs...) = System(
+            joinpath(data_dir, "6mrr_nowater.pdb"),
+            ff;
+            array_type=AT,
+            float_type=T,
+            nonbonded_method=SetupCoulombReactionField(),
+            strictness=:nowarn,
+            kwargs...,
+        )
+
+        Molly.reset_tile_launch_autotune_cache!()
+        sys = mk_sys()
+        @test length(sys) < Molly.AUTOTUNE_FUSE_SPECIFIC_MAX_ATOMS
+        @test Molly.config_fuse_specific(Molly.tile_launch_config(sys)) isa Bool
+        @test Molly.config_fuse_specific(
+                Molly.tile_launch_config(mk_sys(autotune_launch=false))) === nothing
+        for fused in (false, true)
+            @test Molly.config_fuse_specific(Molly.tile_launch_config(mk_sys(
+                    launch_config=Molly.TileLaunchConfig(fuse_specific=fused)))) == fused
+        end
+
+        # One kernel for all lists gives the forces and virial of a kernel per list
+        results = map((false, true)) do fused
+            Molly.set_tile_launch_config!(sys, Molly.TileLaunchConfig(
+                    Molly.tile_launch_config(sys); fuse_specific=fused))
+            return from_device(forces(sys; n_threads=1)), virial(sys; n_threads=1)
+        end
+        (fs_list, vir_list), (fs_fused, vir_fused) = results
+        rtol = (T == Float32 ? 1e-4 : 1e-10)
+        @test isapprox(Molly.ustrip_vec.(fs_fused), Molly.ustrip_vec.(fs_list); rtol=rtol)
+        @test isapprox(ustrip.(vir_fused), ustrip.(vir_list); rtol=rtol)
+
+        # The fused kernel called directly, so that it is tested if `forces` were to take a
+        #   kernel per list either way, on lists of 1 to 5 atoms and an empty list
+        ff_charmm = MolecularForceField(
+            joinpath.(ff_dir, ["charmm36.xml", "charmm36_water.xml"])...;
+            strictness=:nowarn,
+        )
+        sys_charmm = Molly.add_position_restraints(
+            System(
+                joinpath(data_dir, "6mrr_nowater.pdb"),
+                ff_charmm;
+                array_type=AT,
+                float_type=T,
+                nonbonded_method=SetupCoulombReactionField(),
+                autotune_launch=false,
+                strictness=:nowarn,
+            ),
+            100.0u"kJ * mol^-1 * nm^-2";
+            atom_selector=Molly.is_heavy_atom,
+        )
+        lists = values(sys_charmm.specific_inter_lists)
+        bonds = first(filter(l -> l isa InteractionList2Atoms, collect(lists)))
+        empty_list = InteractionList2Atoms(similar(bonds.is, 0), similar(bonds.js, 0),
+                                           similar(bonds.inters, 0), String[])
+        lists = (lists..., empty_list)
+        n_atoms_list(::Molly.SpecificInteractionList{N}) where N = N
+        @test sort(unique(map(n_atoms_list, lists))) == [1, 2, 3, 4, 5]
+        results = map((false, true)) do fused
+            fs_mat = zeros(T, 3, length(sys_charmm)) |> AT
+            vir = Molly.virial_slots_array(zeros(T, 3, 3) |> AT)
+            Molly.specific_forces_gpu!(fs_mat, vir, lists, sys_charmm.coords,
+                    sys_charmm.velocities, sys_charmm.atoms, sys_charmm.boundary, Val(true),
+                    0, sys_charmm.force_units, Val(T); fused=fused)
+            return Array(fs_mat), dropdims(sum(Array(vir); dims=3); dims=3)
+        end
+        (fs_list, vir_list), (fs_fused, vir_fused) = results
+        @test maximum(abs, fs_list) > 0
+        @test isapprox(fs_fused, fs_list; rtol=rtol)
+        @test isapprox(vir_fused, vir_list; rtol=rtol)
+    end
+end

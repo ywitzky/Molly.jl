@@ -1047,6 +1047,7 @@ struct TileLaunchConfig
     tile_threads::NTuple{2, Int}
     energy_block_y::Int
     tile_tree_min_blocks::Int
+    fuse_specific::Int #   0 is not set, 1 is a kernel per list and 2 is one kernel for all lists 
 end
 
 function TileLaunchConfig(;
@@ -1054,7 +1055,8 @@ function TileLaunchConfig(;
                           force_maxregs=nothing,
                           tile_threads=nothing,
                           energy_block_y=nothing,
-                          tile_tree_min_blocks=nothing)
+                          tile_tree_min_blocks=nothing,
+                          fuse_specific=nothing)
     force_block_y === nothing || force_block_y > 0 ||
         throw(ArgumentError("force_block_y must be positive or nothing"))
     force_maxregs === nothing || force_maxregs > 0 ||
@@ -1078,6 +1080,7 @@ function TileLaunchConfig(;
         tile_threads_raw,
         Int(something(energy_block_y, TILE_LAUNCH_UNSET)),
         Int(something(tile_tree_min_blocks, TILE_LAUNCH_UNSET)),
+        (fuse_specific === nothing ? TILE_LAUNCH_UNSET : (Bool(fuse_specific) ? 2 : 1)),
     )
 end
 
@@ -1105,6 +1108,27 @@ end
     value = config.tile_tree_min_blocks
     return iszero(value) ? nothing : value
 end
+
+@inline function config_fuse_specific(config::TileLaunchConfig)
+    value = config.fuse_specific
+    return iszero(value) ? nothing : value == 2
+end
+
+# A copy of `config` with the values given changed
+function TileLaunchConfig(config::TileLaunchConfig;
+                          force_block_y=config_force_block_y(config),
+                          force_maxregs=config_force_maxregs(config),
+                          tile_threads=config_tile_threads(config),
+                          energy_block_y=config_energy_block_y(config),
+                          tile_tree_min_blocks=config_tile_tree_min_blocks(config),
+                          fuse_specific=config_fuse_specific(config))
+    return TileLaunchConfig(; force_block_y, force_maxregs, tile_threads, energy_block_y,
+                            tile_tree_min_blocks, fuse_specific)
+end
+
+# Whether the specific interaction lists run as one kernel, see `specific_forces_gpu!`,
+#   which they do not unless set or chosen by `optimize_tile_launch_config!`
+fuse_specific_lists(config::TileLaunchConfig) = config.fuse_specific == 2
 
 function check_float_types(T, TH)
     if promote_type(T, TH) != TH
