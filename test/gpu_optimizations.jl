@@ -504,3 +504,57 @@ end
     @test Molly.hilbert_cell_index(-0.1f0, 2.0f0, 0.5f0, true, 2) == UInt32(3)
     @test_throws InexactError Molly.hilbert_cell_index(NaN32, 2.0f0, 0.5f0, true, 2)
 end
+
+@testset "Specific energy kernel" begin
+    # The energy kernel of one list on lists of 1 to 5 atoms and an empty list, against the
+    #   energy on the CPU
+    ff_charmm = MolecularForceField(
+        joinpath.(ff_dir, ["charmm36.xml", "charmm36_water.xml"])...;
+        strictness=:nowarn,
+    )
+    mk_sys(AT, T) = Molly.add_position_restraints(
+        System(
+            joinpath(data_dir, "6mrr_nowater.pdb"),
+            ff_charmm;
+            array_type=AT,
+            float_type=T,
+            nonbonded_method=SetupCoulombReactionField(),
+            autotune_launch=false,
+            strictness=:nowarn,
+        ),
+        100.0u"kJ * mol^-1 * nm^-2";
+        atom_selector=Molly.is_heavy_atom,
+    )
+    n_atoms_list(::Molly.SpecificInteractionList{N}) where N = N
+
+    for AT in array_list_metal[2:end]
+        T = Molly.default_float_type(AT, Float64)
+        sys_gpu = mk_sys(AT, T)
+        sys_cpu = mk_sys(Array, T)
+        lists_gpu = values(sys_gpu.specific_inter_lists)
+        lists_cpu = values(sys_cpu.specific_inter_lists)
+        bonds = first(filter(l -> l isa InteractionList2Atoms, collect(lists_gpu)))
+        empty_list = InteractionList2Atoms(similar(bonds.is, 0), similar(bonds.js, 0),
+                                           similar(bonds.inters, 0), String[])
+        @test sort(unique(map(n_atoms_list, lists_gpu))) == [1, 2, 3, 4, 5]
+
+        buffers = Molly.init_buffers!(sys_gpu, 1)
+        rtol = (T == Float32 ? 1e-4 : 1e-10)
+        pes_gpu = []
+        for (il_gpu, il_cpu) in zip((lists_gpu..., empty_list), (lists_cpu..., empty_list))
+            fill!(buffers.pe_vec_nounits, zero(T))
+            Molly.specific_pe_gpu!(buffers.pe_vec_nounits, il_gpu, sys_gpu.coords,
+                                   sys_gpu.velocities, sys_gpu.atoms, sys_gpu.boundary, 0,
+                                   sys_gpu.energy_units, Val(T))
+            pe_gpu = sum(from_device(buffers.pe_vec_nounits))
+            pe_cpu = ustrip(Molly.specific_pe_lists(
+                    zero(T) * sys_cpu.energy_units, (il_cpu,), sys_cpu.atoms, sys_cpu.coords,
+                    sys_cpu.velocities, sys_cpu.boundary, sys_cpu.energy_units, 0))
+            push!(pes_gpu, pe_gpu)
+            @test isapprox(pe_gpu, pe_cpu; rtol=rtol, atol=rtol * 1e-3)
+        end
+        # The energies are not all zero, though the position restraints are at their
+        #   reference positions
+        @test count(!iszero, pes_gpu) >= 4
+    end
+end

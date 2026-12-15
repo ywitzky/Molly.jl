@@ -677,138 +677,31 @@ end
     end
 end
 
-function specific_pe_gpu!(pe_vec_nounits, inter_list::InteractionList1Atoms, coords::AbstractArray{SVector{D, C}},
-                          velocities, atoms, boundary, step_n, energy_units, ::Val{T}) where {D, C, T}
+function specific_pe_gpu!(pe_vec_nounits, inter_list::SpecificInteractionList,
+                          coords::AbstractArray{SVector{D, C}}, velocities, atoms, boundary,
+                          step_n, energy_units, ::Val{T}) where {D, C, T}
     backend = get_backend(coords)
     n_threads_gpu = gpu_threads_specific(length(inter_list))
-    kernel! = specific_pe_1_atoms_kernel!(backend, n_threads_gpu)
-    kernel!(pe_vec_nounits, coords, velocities, atoms, boundary, step_n, inter_list.is,
-            inter_list.inters, inter_list.data, Val(energy_units); ndrange=length(inter_list))
-    return pe_vec_nounits
-end
-
-function specific_pe_gpu!(pe_vec_nounits, inter_list::InteractionList2Atoms, coords::AbstractArray{SVector{D, C}},
-                          velocities, atoms, boundary, step_n, energy_units, ::Val{T}) where {D, C, T}
-    backend = get_backend(coords)
-    n_threads_gpu = gpu_threads_specific(length(inter_list))
-    kernel! = specific_pe_2_atoms_kernel!(backend, n_threads_gpu)
-    kernel!(pe_vec_nounits, coords, velocities, atoms, boundary, step_n, inter_list.is,
-            inter_list.js, inter_list.inters, inter_list.data, Val(energy_units);
-            ndrange=length(inter_list))
-    return pe_vec_nounits
-end
-
-function specific_pe_gpu!(pe_vec_nounits, inter_list::InteractionList3Atoms, coords::AbstractArray{SVector{D, C}},
-                          velocities, atoms, boundary, step_n, energy_units, ::Val{T}) where {D, C, T}
-    backend = get_backend(coords)
-    n_threads_gpu = gpu_threads_specific(length(inter_list))
-    kernel! = specific_pe_3_atoms_kernel!(backend, n_threads_gpu)
-    kernel!(pe_vec_nounits, coords, velocities, atoms, boundary, step_n, inter_list.is,
-            inter_list.js, inter_list.ks, inter_list.inters, inter_list.data, Val(energy_units);
-            ndrange=length(inter_list))
-    return pe_vec_nounits
-end
-
-function specific_pe_gpu!(pe_vec_nounits, inter_list::InteractionList4Atoms, coords::AbstractArray{SVector{D, C}},
-                          velocities, atoms, boundary, step_n, energy_units, ::Val{T}) where {D, C, T}
-    backend = get_backend(coords)
-    n_threads_gpu = gpu_threads_specific(length(inter_list))
-    kernel! = specific_pe_4_atoms_kernel!(backend, n_threads_gpu)
-    kernel!(pe_vec_nounits, coords, velocities, atoms, boundary, step_n, inter_list.is,
-            inter_list.js, inter_list.ks, inter_list.ls, inter_list.inters, inter_list.data,
+    kernel! = specific_pe_kernel!(backend, n_threads_gpu)
+    kernel!(pe_vec_nounits, coords, velocities, atoms, boundary, step_n,
+            inter_list_indices(inter_list), inter_list.inters, inter_list.data,
             Val(energy_units); ndrange=length(inter_list))
     return pe_vec_nounits
 end
 
-function specific_pe_gpu!(pe_vec_nounits, inter_list::InteractionList5Atoms, coords::AbstractArray{SVector{D, C}},
-                          velocities, atoms, boundary, step_n, energy_units, ::Val{T}) where {D, C, T}
-    backend = get_backend(coords)
-    n_threads_gpu = gpu_threads_specific(length(inter_list))
-    kernel! = specific_pe_5_atoms_kernel!(backend, n_threads_gpu)
-    kernel!(pe_vec_nounits, coords, velocities, atoms, boundary, step_n, inter_list.is,
-            inter_list.js, inter_list.ks, inter_list.ls, inter_list.ms, inter_list.inters,
-            inter_list.data, Val(energy_units); ndrange=length(inter_list))
-    return pe_vec_nounits
-end
-
-@kernel inbounds=true function specific_pe_1_atoms_kernel!(energy, @Const(coords), @Const(velocities),
-                    @Const(atoms), boundary, step_n, @Const(is), @Const(inters), @Const(data),
-                    ::Val{E}) where E
-    inter_i = @index(Global, Linear)
-
-    if inter_i <= length(is)
-        i = is[inter_i]
-        pe = potential_energy_gpu(inters[inter_i], coords[i], boundary, atoms[i], E,
-                                  velocities[i], step_n, data)
-        if unit(pe) != E
-            error("wrong energy unit returned, was expecting $E but got $(unit(pe))")
-        end
-        Atomix.@atomic :monotonic energy[energy_slot(inter_i, length(energy))] += ustrip(pe)
-    end
-end
-
-@kernel inbounds=true function specific_pe_2_atoms_kernel!(energy, @Const(coords), @Const(velocities),
-                    @Const(atoms), boundary, step_n, @Const(is), @Const(js), @Const(inters),
-                    @Const(data), ::Val{E}) where E
-    inter_i = @index(Global, Linear)
-
-    if inter_i <= length(is)
-        i, j = is[inter_i], js[inter_i]
-        pe = potential_energy_gpu(inters[inter_i], coords[i], coords[j], boundary, atoms[i],
-                                  atoms[j], E, velocities[i], velocities[j], step_n, data)
-        if unit(pe) != E
-            error("wrong energy unit returned, was expecting $E but got $(unit(pe))")
-        end
-        Atomix.@atomic :monotonic energy[energy_slot(inter_i, length(energy))] += ustrip(pe)
-    end
-end
-
-@kernel inbounds=true function specific_pe_3_atoms_kernel!(energy, @Const(coords), @Const(velocities),
-                    @Const(atoms), boundary, step_n, @Const(is), @Const(js), @Const(ks),
+# The energy of interaction `inter_i` of a list of interactions of `K` atoms, with the
+#   arrays of atom indices `idx`, is added to `energy`
+@kernel inbounds=true function specific_pe_kernel!(energy, @Const(coords),
+                    @Const(velocities), @Const(atoms), boundary, step_n, @Const(idx),
                     @Const(inters), @Const(data), ::Val{E}) where E
     inter_i = @index(Global, Linear)
 
-    if inter_i <= length(is)
-        i, j, k = is[inter_i], js[inter_i], ks[inter_i]
-        pe = potential_energy_gpu(inters[inter_i], coords[i], coords[j], coords[k], boundary,
-                                  atoms[i], atoms[j], atoms[k], E, velocities[i], velocities[j],
-                                  velocities[k], step_n, data)
-        if unit(pe) != E
-            error("wrong energy unit returned, was expecting $E but got $(unit(pe))")
-        end
-        Atomix.@atomic :monotonic energy[energy_slot(inter_i, length(energy))] += ustrip(pe)
-    end
-end
-
-@kernel inbounds=true function specific_pe_4_atoms_kernel!(energy, @Const(coords), @Const(velocities),
-                    @Const(atoms), boundary, step_n, @Const(is), @Const(js), @Const(ks),
-                    @Const(ls), @Const(inters), @Const(data), ::Val{E}) where E
-    inter_i = @index(Global, Linear)
-
-    if inter_i <= length(is)
-        i, j, k, l = is[inter_i], js[inter_i], ks[inter_i], ls[inter_i]
-        pe = potential_energy_gpu(inters[inter_i], coords[i], coords[j], coords[k], coords[l],
-                                  boundary, atoms[i], atoms[j], atoms[k], atoms[l], E,
-                                  velocities[i], velocities[j], velocities[k], velocities[l],
-                                  step_n, data)
-        if unit(pe) != E
-            error("wrong energy unit returned, was expecting $E but got $(unit(pe))")
-        end
-        Atomix.@atomic :monotonic energy[energy_slot(inter_i, length(energy))] += ustrip(pe)
-    end
-end
-
-@kernel inbounds=true function specific_pe_5_atoms_kernel!(energy, @Const(coords), @Const(velocities),
-                    @Const(atoms), boundary, step_n, @Const(is), @Const(js), @Const(ks),
-                    @Const(ls), @Const(ms), @Const(inters), @Const(data), ::Val{E}) where E
-    inter_i = @index(Global, Linear)
-
-    if inter_i <= length(is)
-        i, j, k, l, m = is[inter_i], js[inter_i], ks[inter_i], ls[inter_i], ms[inter_i]
-        pe = potential_energy_gpu(inters[inter_i], coords[i], coords[j], coords[k], coords[l],
-                                  coords[m], boundary, atoms[i], atoms[j], atoms[k], atoms[l],
-                                  atoms[m], E, velocities[i], velocities[j], velocities[k],
-                                  velocities[l], velocities[m], step_n, data)
+    if inter_i <= length(first(idx))
+        # The closures are not covered by the `@inbounds` of the kernel
+        ids = map(is -> @inbounds(is[inter_i]), idx)
+        pe = potential_energy_gpu(inters[inter_i], map(i -> @inbounds(coords[i]), ids)...,
+                                  boundary, map(i -> @inbounds(atoms[i]), ids)..., E,
+                                  map(i -> @inbounds(velocities[i]), ids)..., step_n, data)
         if unit(pe) != E
             error("wrong energy unit returned, was expecting $E but got $(unit(pe))")
         end
